@@ -59,7 +59,8 @@ const store = new Store({
 });
 
 // Old versions kept tokens on the device. The Worker keeps them now.
-for (const key of [`${NS}:sync`, `${NS}:todoist`]) localStorage.removeItem(key);
+// This also runs on the GitHub Pages demo, where the first version kept them.
+for (const ns of ['lb', 'lbdemo']) for (const key of [`${ns}:sync`, `${ns}:todoist`]) localStorage.removeItem(key);
 
 // ---------- API of the Worker ----------
 
