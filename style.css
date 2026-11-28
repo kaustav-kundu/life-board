@@ -840,6 +840,16 @@ button.cell:hover { border-color: var(--ink-3); }
 }
 
 .row > input[name="name"] { flex: 1 1 170px; min-width: 0; }
+.row > a { color: var(--ink-2); padding: 0 4px; }
+
+.steps {
+  margin: 0;
+  padding-left: 1.3em;
+  list-style: decimal;
+  color: var(--ink-2);
+  line-height: 1.5;
+}
+.steps li + li { margin-top: 4px; }
 
 /* ---------- footer and toast ---------- */
 

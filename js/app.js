@@ -7,6 +7,7 @@ import { DemoTasks, Todoist, normalizeTask } from './todoist.js';
 const DEMO = new URLSearchParams(location.search).has('demo');
 const NS = DEMO ? 'lbdemo' : 'lb';
 const VIEWS = ['now', 'plan', 'trends', 'settings'];
+const WIDGET_URL = 'widget/Life%20Board.js';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -516,7 +517,36 @@ function viewTrends(t) {
 
 // ----- Settings -----
 
+let widgetText = null;
+
+function fetchWidget() {
+  return fetch(WIDGET_URL, { cache: 'no-store' }).then((r) => {
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r.text();
+  });
+}
+
+// The older copy command. It works in some browsers that block the clipboard API.
+function oldCopy(text) {
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.cssText = 'position:fixed;top:0;opacity:0';
+  document.body.append(area);
+  area.select();
+  area.setSelectionRange(0, text.length);
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch (e) {
+    ok = false;
+  }
+  area.remove();
+  return ok;
+}
+
 function viewSettings(t) {
+  if (!widgetText) fetchWidget().then((text) => { widgetText = text; }).catch(() => {});
   const cfg = store.config();
   const habitRows = cfg.habits.map((h) => `<li class="${h.archived ? 'archived' : ''}">
       <input data-change="habit-name" data-id="${esc(h.id)}" value="${esc(h.name)}" aria-label="Habit name">
@@ -536,7 +566,12 @@ function viewSettings(t) {
       .map(([v, name]) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select></li>`;
   }).join('');
 
-  const connections = DEMO ? '' : `
+  const connections = DEMO ? `
+    <section>
+      <h2 class="rule">Todoist and sync</h2>
+      <p class="sub">This is the demo, so it cannot connect to Todoist or GitHub.</p>
+      <p><a href="${esc(location.pathname)}#settings">Open the real board</a> to connect them.</p>
+    </section>` : `
     <section>
       <h2 class="rule">Todoist</h2>
       <p class="sub">${hasTodoist ? 'A token is saved on this device.' : 'Not connected.'} ${T.status === 'auth' || T.status === 'error' ? esc(T.error) : ''}</p>
@@ -581,6 +616,18 @@ function viewSettings(t) {
     </section>
     ${projectRows ? `<section><h2 class="rule">Projects</h2><p class="sub">Choose where each Todoist project shows.</p><ul class="rows">${projectRows}</ul></section>` : ''}
     ${connections}
+    <section>
+      <h2 class="rule">Phone widget</h2>
+      <p class="sub">The widget shows today's habits and the top tasks on the Home Screen and the Lock Screen. It runs in the free app Scriptable.</p>
+      <ol class="steps">
+        <li>Install Scriptable from the App Store.</li>
+        <li>Copy the script. In Scriptable, tap +, paste, and name the script Life Board.</li>
+        <li>Run it once in Scriptable and type the 2 tokens.</li>
+        <li>Add a Scriptable widget to the Home Screen. Edit it and choose the script Life Board.</li>
+      </ol>
+      <div class="row"><button class="primary" data-act="copy-widget">Copy the widget script</button><a href="${WIDGET_URL}" target="_blank" rel="noopener">Open the script</a></div>
+      <p class="hint">Widget parameter: type work or home to show one area. iOS decides when the widget updates, often every 15 minutes or more.</p>
+    </section>
     <section>
       <h2 class="rule">Data</h2>
       <p class="sub">Save a copy of the habits, notes, and settings. The copy has no tokens.</p>
@@ -726,6 +773,24 @@ const ACTIONS = {
     a.download = `life-board-${today()}.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  },
+  // Safari allows a copy only during the tap. Settings loads the script first,
+  // so the copy can start at once. If the script is not loaded yet, it goes in as a promise.
+  async 'copy-widget'() {
+    const done = () => toast('The widget script is copied. Paste it into a new script in Scriptable.');
+    try {
+      if (widgetText) {
+        await navigator.clipboard.writeText(widgetText);
+      } else {
+        const blob = fetchWidget().then((t) => new Blob([t], { type: 'text/plain' }));
+        await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]);
+      }
+      done();
+    } catch (e) {
+      if (widgetText && oldCopy(widgetText)) return done();
+      console.warn('copy-widget:', e);
+      toast('The copy did not work. Open the script and copy it from there.');
+    }
   },
   undo() {
     const fn = undoFn;

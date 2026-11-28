@@ -2,7 +2,7 @@
 // Rule: try the network first, and use the saved copy if the network fails.
 // It handles only the files of this site. Calls to Todoist and GitHub pass through.
 
-const CACHE = 'life-board-v2';
+const CACHE = 'life-board-v3';
 const SHELL = [
   './',
   'index.html',

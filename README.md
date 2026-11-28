@@ -77,6 +77,39 @@ node --test tests/
 
 For an iPad that shows the board all day: connect the charger, set Auto-Lock to Never, and turn on "Keep the screen on" in Settings.
 
+Each device keeps its own tokens because the board has no server. A static page has no private place to keep a token for all devices. The private data repo cannot hold the tokens either, because a device needs a token to read that repo.
+
+## Phone widget
+
+The widget shows today's habits and the top tasks on the Home Screen, the Lock Screen, and in StandBy. It runs in Scriptable, a free iOS app that runs JavaScript widgets. It uses the same rules and order as the board.
+
+1. Install Scriptable.
+2. In the board, open Settings, then "Copy the widget script".
+3. In Scriptable, tap +, paste, and name the script `Life Board`.
+4. Run the script once in Scriptable. Type the Todoist token and the GitHub user, repo, and token. Use "Check the connection".
+5. Add a Scriptable widget, edit it, and choose the script `Life Board`.
+
+| Size | Shows |
+|---|---|
+| Small | The date, the habit marks, the top 3 tasks |
+| Medium | The date, the habits by name, the top 5 tasks with dates |
+| Large | The habits, the top 4 tasks for each area, the counts |
+| Lock Screen | The top 3 tasks (rectangle), the habits done (circle), 1 line (inline) |
+
+- Widget parameter: an area name such as `work` or `home` shows only that area.
+- A tap on a task opens it in Todoist. A tap on any other part opens the board.
+- The tokens stay in the iOS Keychain of the phone.
+- iOS decides when the widget updates, often every 15 minutes or more. A habit that you mark on the board can show late in the widget.
+- With no network, the widget shows the last data and the time of that data.
+
+The script is one file, `widget/Life Board.js`. The build tool makes it from `js/core.js`, `js/todoist.js`, `js/widget-model.js`, and `widget/main.js`. After a change to one of these files, build it again:
+
+```bash
+node tools/build-widget.mjs
+```
+
+A test fails if the built file is out of date. The tests run the built script against a fake Scriptable API (`tests/fake-scriptable.js`).
+
 ## Import old marks from Obsidian
 
 The tool reads the frontmatter of daily notes named `YYYY-MM-DD.md`.
@@ -94,3 +127,5 @@ It prints a summary and changes nothing. Add `--write` to save the month files. 
 - Habits are yes or no. There are no number habits yet.
 - A recurring task has no Move button, because a new date can remove the repeat rule in Todoist.
 - The brief counts open tasks only. It does not know which tasks you completed.
+- The widget passed tests with a fake Scriptable API only. The first run on a phone is the true test.
+- The widget cannot mark a habit or a task. A tap opens the board or Todoist.
