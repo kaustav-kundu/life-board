@@ -1,0 +1,10 @@
+# Cloudflare serves only the board's files. Everything else stays private:
+# the Worker code, tests, tools, configs, local secrets (.dev.vars), node_modules.
+/*
+!/index.html
+!/style.css
+!/sw.js
+!/manifest.webmanifest
+!/js/
+!/icons/
+!/widget/

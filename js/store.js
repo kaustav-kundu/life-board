@@ -1,39 +1,20 @@
 // Habit data, notes, daily picks, and config.
 // Each device keeps a full local copy and works offline.
-// If a GitHub repo is set, the store merges with JSON files in that repo.
+// With a remote (see remote.js), the store merges the local files with the remote files.
 //
-// Files in the repo:
+// Files:
 //   config.json          habits, areas, board settings
 //   habits/YYYY-MM.json  one file for each month: check marks, notes, picks
 
 import { defaultConfig, emptyMonth, mergeConfig, mergeMonth, monthOf, todayYmd } from './core.js';
-
-const GITHUB = 'https://api.github.com';
-
-export function b64encode(text) {
-  let bin = '';
-  for (const byte of new TextEncoder().encode(text)) bin += String.fromCharCode(byte);
-  return btoa(bin);
-}
-
-export function b64decode(b64) {
-  const bin = atob(String(b64).replace(/\s/g, ''));
-  return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
-}
-
-class HttpError extends Error {
-  constructor(status, what) {
-    super(`${what} failed with HTTP ${status}`);
-    this.status = status;
-  }
-}
+import { HttpError } from './remote.js';
 
 const clone = (x) => JSON.parse(JSON.stringify(x));
 
 export class Store {
-  constructor({ storage, fetchFn, ns = 'lb', onChange = () => {}, onStatus = () => {}, now = () => Date.now(), pushDelay = 2500 }) {
+  constructor({ storage, remote = null, ns = 'lb', onChange = () => {}, onStatus = () => {}, now = () => Date.now(), pushDelay = 2500 }) {
     this.storage = storage;
-    this.fetchFn = fetchFn;
+    this.remote = remote;
     this.ns = ns;
     this.onChange = onChange;
     this.onStatus = onStatus;
@@ -192,30 +173,33 @@ export class Store {
     return files;
   }
 
-  // ---------- GitHub sync ----------
-
-  syncSettings() {
-    try {
-      return JSON.parse(this.storage.getItem(`${this.ns}:sync`)) || {};
-    } catch {
-      return {};
-    }
-  }
-
-  setSyncSettings(settings) {
-    if (settings) this.storage.setItem(`${this.ns}:sync`, JSON.stringify(settings));
-    else this.storage.removeItem(`${this.ns}:sync`);
-    // Forget the remote versions. The next sync reads each file again.
-    for (const path of this._paths()) {
-      const rec = this._rec(path);
-      if (rec) this._put(path, { ...rec, sha: null, etag: null, dirty: !!rec.data });
-    }
-    this._setStatus(this.connected() ? 'syncing' : 'local', '');
-  }
+    // ---------- sync ----------
 
   connected() {
-    const s = this.syncSettings();
-    return !!(s.owner && s.repo && s.token);
+    return !!this.remote;
+  }
+
+  // Use a new remote. kind names it, for example 'worker'. A new kind forgets the
+  // remote versions, so the next sync reads each file again.
+  setRemote(remote, kind = null) {
+    this.remote = remote;
+    const key = `${this.ns}:remote`;
+    if (kind && this.storage.getItem(key) !== kind) {
+      for (const path of this._paths()) {
+        const rec = this._rec(path);
+        if (rec) this._put(path, { data: rec.data, rev: rec.rev, version: null, etag: null, dirty: !!rec.data });
+      }
+      this.storage.setItem(key, kind);
+    }
+    this._setStatus(remote ? 'syncing' : 'local', '');
+  }
+
+  // Remove every local file. Use it when a different person signs in on this device.
+  clearLocal() {
+    for (const path of this._paths()) this.storage.removeItem(this._key(path));
+    this.storage.removeItem(`${this.ns}:paths`);
+    this.storage.removeItem(`${this.ns}:remote`);
+    this.mem.clear();
   }
 
   _setStatus(status, text = '') {
@@ -224,7 +208,7 @@ export class Store {
     this.onStatus(status, text);
   }
 
-  // Merge local files with the repo. Returns a promise that never rejects.
+  // Merge local files with the remote. Returns a promise that never rejects.
   sync(extraPaths = []) {
     if (!this.connected()) {
       this._setStatus('local');
@@ -250,9 +234,7 @@ export class Store {
       this._setStatus('ok');
     } catch (err) {
       if (err instanceof HttpError && (err.status === 401 || err.status === 403)) {
-        this._setStatus('auth', 'GitHub refused the token.');
-      } else if (err instanceof HttpError && err.status === 404) {
-        this._setStatus('error', 'GitHub did not find the repo, or the token cannot write to it.');
+        this._setStatus('auth', this.remote.authText);
       } else if (err instanceof HttpError) {
         this._setStatus('error', err.message);
       } else {
@@ -263,20 +245,6 @@ export class Store {
     return localChanged;
   }
 
-  _headers() {
-    return {
-      Authorization: `Bearer ${this.syncSettings().token}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-    };
-  }
-
-  _url(path) {
-    const s = this.syncSettings();
-    const branch = s.branch ? `?ref=${encodeURIComponent(s.branch)}` : '';
-    return `${GITHUB}/repos/${encodeURIComponent(s.owner)}/${encodeURIComponent(s.repo)}/contents/${path}${branch}`;
-  }
-
   // Pull, merge, and push one file. Returns true if the local copy changed.
   async _syncFile(path) {
     let localChanged = false;
@@ -285,61 +253,43 @@ export class Store {
       const rec = this._rec(path);
       if (!rec || !rec.dirty) return localChanged;
       if (await this._push(path)) return localChanged;
-      // The repo changed between the pull and the push. Pull again.
+      // The remote changed between the pull and the push. Pull again.
     }
     throw new HttpError(409, `Sync of ${path}`);
   }
 
   async _pull(path) {
     const before = this._rec(path) || {};
-    const headers = this._headers();
-    if (before.etag) headers['If-None-Match'] = before.etag;
-    const res = await this.fetchFn(this._url(path), { headers, cache: 'no-store' });
-    if (res.status === 304) return false;
-    if (res.status === 404) {
-      // The file is not in the repo yet. Push the local copy, if there is one.
+    const r = await this.remote.get(path, before.etag || null);
+    if (r.status === 304) return false;
+    if (r.status === 404) {
+      // The remote has no copy yet. Push the local copy, if there is one.
       const rec = this._rec(path);
-      if (rec && rec.data) this._put(path, { ...rec, sha: null, etag: null, dirty: true });
+      if (rec && rec.data) this._put(path, { ...rec, version: null, etag: null, dirty: true });
       return false;
     }
-    if (!res.ok) throw new HttpError(res.status, `Read of ${path}`);
-    const body = await res.json();
-    const remote = JSON.parse(b64decode(body.content));
     const rec = this._rec(path) || {};
     const local = rec.data || this._empty(path);
-    const m = path === 'config.json' ? mergeConfig(local, remote) : mergeMonth(local, remote);
+    const m = path === 'config.json' ? mergeConfig(local, r.data) : mergeMonth(local, r.data);
     this._put(path, {
       data: m.data,
-      sha: body.sha,
-      etag: res.headers.get('etag'),
+      version: r.version,
+      etag: r.etag || null,
       dirty: m.remoteStale,
       rev: (rec.rev || 0) + (m.localStale ? 1 : 0),
     });
     return m.localStale;
   }
 
-  // Returns true if the push worked, false on a version conflict.
+  // Returns true if the push worked, false if the remote changed first.
   async _push(path) {
     const rec = this._rec(path);
     const rev = rec.rev || 0;
-    const body = {
-      message: `Update ${path}`,
-      content: b64encode(`${JSON.stringify(rec.data, null, 1)}\n`),
-    };
-    if (rec.sha) body.sha = rec.sha;
-    const branch = this.syncSettings().branch;
-    if (branch) body.branch = branch;
-    const res = await this.fetchFn(this._url(path).split('?')[0], {
-      method: 'PUT',
-      headers: { ...this._headers(), 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (res.status === 409 || res.status === 422) return false;
-    if (!res.ok) throw new HttpError(res.status, `Write of ${path}`);
-    const out = await res.json();
+    const r = await this.remote.put(path, rec.data, rec.version || null);
+    if (!r.ok) return false;
     const cur = this._rec(path);
     // If the user changed the file during the push, it stays dirty.
-    this._put(path, { ...cur, sha: out.content.sha, etag: null, dirty: (cur.rev || 0) !== rev });
+    this._put(path, { ...cur, version: r.version, etag: null, dirty: (cur.rev || 0) !== rev });
     return true;
   }
 }

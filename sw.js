@@ -1,8 +1,8 @@
 // Service worker. It lets the board open with no network.
 // Rule: try the network first, and use the saved copy if the network fails.
-// It handles only the files of this site. Calls to Todoist and GitHub pass through.
+// It handles only the files of this site. API calls pass through.
 
-const CACHE = 'life-board-v3';
+const CACHE = 'life-board-v4';
 const SHELL = [
   './',
   'index.html',
@@ -11,6 +11,7 @@ const SHELL = [
   'js/core.js',
   'js/store.js',
   'js/todoist.js',
+  'js/remote.js',
   'manifest.webmanifest',
   'icons/icon.svg',
   'icons/icon-180.png',
@@ -31,6 +32,8 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
+  // The API and the sign-in pages always go to the network. The store keeps its own copy.
+  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/cdn-cgi/')) return;
   event.respondWith(
     fetch(event.request)
       .then((res) => {

@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { OUT } from '../tools/build-widget.mjs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../widget/Life Board.js');
 
 // A fake Scriptable API, to run the built widget script in Node.
 
@@ -37,7 +40,7 @@ export async function runScript({ family = 'medium', keychain = {}, routes = () 
       this.headers = {};
     }
     async loadString() {
-      const r = routes(this.url, this.headers);
+      const r = await routes(this.url, this.headers);
       if (!r) throw new Error('The Internet connection appears to be offline.');
       this.response = { statusCode: r.status };
       return typeof r.body === 'string' ? r.body : JSON.stringify(r.body);
@@ -108,7 +111,7 @@ export async function runScript({ family = 'medium', keychain = {}, routes = () 
     config: { runsInWidget: !inApp, runsInAccessoryWidget: false, runsInApp: inApp, widgetFamily: inApp ? null : family },
     args: { widgetParameter: param },
   };
-  await vm.runInNewContext(`(async () => {\n${fs.readFileSync(OUT, 'utf8')}\n})()`, ctx);
+  await vm.runInNewContext(`(async () => {\n${fs.readFileSync(SCRIPT, 'utf8')}\n})()`, ctx);
   return { ...out, store, files };
 }
 

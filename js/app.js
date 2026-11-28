@@ -1,10 +1,14 @@
-// Screens and events. Logic is in core.js, data in store.js, tasks in todoist.js.
+// Screens and events. Logic is in core.js, data in store.js.
+// The board runs on its Worker (see worker/). The Worker signs the user in,
+// keeps the data files and the tokens, and calls the task source.
+// On GitHub Pages, and with ?demo, the board runs the demo with no server.
 
 import * as C from './core.js';
+import { WorkerRemote } from './remote.js';
 import { Store } from './store.js';
-import { DemoTasks, Todoist, normalizeTask } from './todoist.js';
+import { DemoTasks, todoistList, todoistTask } from './todoist.js';
 
-const DEMO = new URLSearchParams(location.search).has('demo');
+const DEMO = new URLSearchParams(location.search).has('demo') || location.hostname.endsWith('github.io');
 const NS = DEMO ? 'lbdemo' : 'lb';
 const VIEWS = ['now', 'plan', 'trends', 'settings'];
 const WIDGET_URL = 'widget/Life%20Board.js';
@@ -12,7 +16,7 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-// Todoist titles can hold Markdown. Show the link text only.
+// Task titles can hold Markdown. Show the link text only.
 const plain = (s) => String(s ?? '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/\*\*([^*]+)\*\*/g, '$1');
 const netFetch = (...args) => fetch(...args);
 
@@ -43,16 +47,63 @@ const ui = {
   moveId: null,
   open: {},
   just: null, // habit mark that the user changed in this render
+  newKey: null, // a widget key that Settings shows once
 };
 const saveUi = () => localStorage.setItem(`${NS}:ui`, JSON.stringify({ range: ui.range, wake: ui.wake }));
 
 const store = new Store({
   storage: localStorage,
-  fetchFn: netFetch,
   ns: NS,
   onChange: () => render(),
   onStatus: () => renderStatus(),
 });
+
+// Old versions kept tokens on the device. The Worker keeps them now.
+for (const key of [`${NS}:sync`, `${NS}:todoist`]) localStorage.removeItem(key);
+
+// ---------- API of the Worker ----------
+
+class ApiFail extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function apiCall(path, method = 'GET', body) {
+  let res;
+  try {
+    res = await netFetch(`/api/${path}`, {
+      method,
+      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: 'same-origin',
+      redirect: 'manual',
+      cache: 'no-store',
+    });
+  } catch {
+    throw new ApiFail(0, 'offline', 'No connection.');
+  }
+  // An ended Cloudflare Access session answers with a redirect to the sign-in page.
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) throw new ApiFail(401, 'auth', 'Sign in again.');
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiFail(res.status, out.error || 'error', out.message || `The server answered with HTTP ${res.status}.`);
+  return out;
+}
+
+// The signed-in user: email, task source, saved secrets, backup, widget keys.
+const ME = { status: DEMO ? 'demo' : 'loading', email: '', source: null, secrets: [], backup: null, widgetKeys: [] };
+
+async function loadMe() {
+  if (DEMO) return;
+  try {
+    Object.assign(ME, await apiCall('me'), { status: 'ok' });
+  } catch (err) {
+    ME.status = err.code === 'auth' || err.status === 401 || err.status === 403 ? 'auth' : 'offline';
+    ME.message = err.message;
+  }
+}
 
 const today = () => C.todayYmd(new Date(), store.config().dayStartHour ?? 3);
 
@@ -90,69 +141,72 @@ function stateOf(habit, t) {
 
 // ---------- tasks ----------
 
-const T = { raw: [], projects: [], status: 'none', error: '', at: 0, seq: 0, sig: '' };
-let demoApi = null;
+// Tasks in the common shape of all task sources (see worker/src/tasks.js).
+// status: none (no source), ok, auth (the source refused the token), error.
+const T = { lists: [], tasks: [], label: 'the task app', status: 'none', error: '', at: 0, seq: 0, sig: '' };
 
-const todoistToken = () => localStorage.getItem(`${NS}:todoist`) || '';
-
-function api() {
-  if (DEMO) return demoApi || (demoApi = new DemoTasks(today()));
-  const token = todoistToken();
-  return token ? new Todoist({ token, fetchFn: netFetch }) : null;
-}
-
-const slim = (r) => ({
-  id: r.id, content: r.content, project_id: r.project_id, priority: r.priority, due: r.due, deadline: r.deadline,
-  checked: r.checked, is_deleted: r.is_deleted, responsible_uid: r.responsible_uid, user_id: r.user_id, added_at: r.added_at,
-});
+// The same methods on the demo page (sample tasks in the browser) and on the Worker.
+let demoTasks = null;
+const source = DEMO
+  ? {
+    async list() {
+      demoTasks = demoTasks || new DemoTasks(today());
+      const opts = { flip: !!store.config().flipPriority };
+      const [raw, projects] = await Promise.all([demoTasks.listTasks(), demoTasks.listProjects()]);
+      return { source: { name: 'demo', label: 'Demo tasks' }, lists: projects.map(todoistList), tasks: raw.map((r) => todoistTask(r, opts)).filter(Boolean) };
+    },
+    close: (id) => demoTasks.close(id),
+    reopen: (id) => demoTasks.reopen(id),
+    add: (text) => demoTasks.quickAdd(text),
+    setDue: (id, date) => demoTasks.setDue(id, date),
+  }
+  : {
+    list: () => apiCall('tasks'),
+    close: (id) => apiCall(`tasks/${encodeURIComponent(id)}/close`, 'POST', {}),
+    reopen: (id) => apiCall(`tasks/${encodeURIComponent(id)}/reopen`, 'POST', {}),
+    add: (text) => apiCall('tasks', 'POST', { text }),
+    setDue: (id, date) => apiCall(`tasks/${encodeURIComponent(id)}/due`, 'POST', { date }),
+  };
 
 function loadTaskCache() {
   const c = DEMO ? null : lsGet(`${NS}:tasks`, null);
-  if (c && todoistToken()) Object.assign(T, { raw: c.raw || [], projects: c.projects || [], at: c.at || 0, status: 'ok' });
+  if (c && c.tasks) Object.assign(T, { lists: c.lists || [], tasks: c.tasks, label: c.label || T.label, at: c.at || 0, status: 'ok' });
 }
 
 async function loadTasks() {
-  const source = api();
-  if (!source) {
-    Object.assign(T, { raw: [], projects: [], status: 'none', error: '' });
-    return;
-  }
   const seq = ++T.seq;
   const before = `${T.status}|${T.sig}`;
   try {
-    const [raw, projects] = await Promise.all([
-      source.listTasks(),
-      source.listProjects().catch(() => T.projects),
-    ]);
+    const r = await source.list();
     if (seq !== T.seq) return;
-    T.raw = raw.map(slim);
-    T.projects = projects.map((p) => ({ id: p.id, name: p.name }));
-    T.at = Date.now();
-    T.status = 'ok';
-    T.error = '';
-    T.sig = JSON.stringify([T.raw, T.projects]);
-    if (!DEMO) localStorage.setItem(`${NS}:tasks`, JSON.stringify({ raw: T.raw, projects: T.projects, at: T.at }));
+    if (!r.source) {
+      Object.assign(T, { lists: [], tasks: [], status: 'none', error: '', at: 0, sig: '' });
+      localStorage.removeItem(`${NS}:tasks`);
+    } else {
+      Object.assign(T, { lists: r.lists, tasks: r.tasks, label: r.source.label, at: Date.now(), status: 'ok', error: '' });
+      T.sig = JSON.stringify([T.lists, T.tasks]);
+      if (!DEMO) localStorage.setItem(`${NS}:tasks`, JSON.stringify({ lists: T.lists, tasks: T.tasks, label: T.label, at: T.at }));
+    }
   } catch (err) {
     if (seq !== T.seq) return;
-    const auth = err.status === 401 || err.status === 403;
-    T.status = auth ? 'auth' : 'error';
-    T.error = auth ? 'Todoist refused the token.' : 'Todoist did not answer. The list can be old.';
+    T.status = err.code === 'source-auth' ? 'auth' : 'error';
+    T.error = err.code === 'offline' ? 'No connection. The list can be old.' : err.message;
   }
   if (`${T.status}|${T.sig}` !== before) render();
 }
 
 function tasks() {
   const cfg = store.config();
-  return T.raw.map((r) => normalizeTask(r, cfg, T.projects)).filter(Boolean);
+  return T.tasks.map((t) => C.withArea(t, cfg, T.lists)).filter(Boolean);
 }
 
-// Change the screen first, then tell Todoist, then read the list again.
+// Change the screen first, then tell the task source, then read the list again.
 async function change(optimistic, send, failText) {
   optimistic();
   T.sig = '';
   render(true);
   try {
-    await send(api());
+    await send(source);
   } catch {
     toast(failText);
   }
@@ -184,7 +238,7 @@ function render(force = false) {
     else b.removeAttribute('aria-current');
   }
   document.body.dataset.view = ui.view;
-  $('#view').innerHTML = (DEMO ? '<p class="banner">Demo data. Nothing goes to Todoist or GitHub. <a href="./">Leave the demo</a></p>' : '')
+  $('#view').innerHTML = (DEMO ? `<p class="banner">Demo data. Nothing leaves this browser. ${location.hostname.endsWith('github.io') ? 'Your own board runs on your Cloudflare Worker.' : '<a href="./">Leave the demo</a>'}</p>` : '')
     + { now: viewNow, plan: viewPlan, trends: viewTrends, settings: viewSettings }[ui.view](t);
   ui.just = null;
   renderStatus();
@@ -192,7 +246,7 @@ function render(force = false) {
 
 function renderStatus() {
   const label = DEMO ? 'Demo' : {
-    local: 'This device only', syncing: 'Syncing', ok: 'Synced', offline: 'Offline', auth: 'Sync problem', error: 'Sync problem',
+    local: 'This device only', syncing: 'Syncing', ok: 'Synced', offline: 'Offline', auth: 'Sign in again', error: 'Sync problem',
   }[store.status];
   const btn = $('#sync');
   btn.dataset.status = DEMO ? 'local' : store.status;
@@ -246,7 +300,7 @@ function taskGate() {
   if (T.status === 'none') {
     return `<section class="notice">
       <h2 class="rule">Tasks</h2>
-      <p>Connect Todoist to see your tasks here. Habits work without it.</p>
+      <p>Connect a task app in Settings to see your tasks here. Habits work without it.</p>
       <p><button class="primary" data-act="view" data-view="settings">Open Settings</button> <a class="btn" href="?demo">See the demo</a></p>
     </section>`;
   }
@@ -255,10 +309,10 @@ function taskGate() {
       <p><button class="primary" data-act="view" data-view="settings">Open Settings</button></p></section>`;
   }
   if (!T.at && T.status === 'error') {
-    return `<section class="notice"><h2 class="rule">Tasks</h2><p>Todoist did not answer. The board tries again each minute.</p>
+    return `<section class="notice"><h2 class="rule">Tasks</h2><p>${esc(T.error)} The board tries again each minute.</p>
       <p><button data-act="sync-now">Try now</button></p></section>`;
   }
-  if (!T.at) return '<section class="notice"><h2 class="rule">Tasks</h2><p>Loading the tasks from Todoist.</p></section>';
+  if (!T.at) return '<section class="notice"><h2 class="rule">Tasks</h2><p>Loading the tasks.</p></section>';
   return '';
 }
 
@@ -319,7 +373,7 @@ function viewNow(t) {
   }).join('')}</div>`;
 
   const quick = gate ? '' : `<form class="quick" data-form="quick">
-      <input name="text" aria-label="Add a task to Todoist" placeholder="Add a task: Call the vet tomorrow p2 #Home" autocomplete="off" enterkeyhint="send">
+      <input name="text" aria-label="Add a task" placeholder="Add a task: Call the vet tomorrow p2 #Home" autocomplete="off" enterkeyhint="send">
       <button>Add</button>
     </form>`;
 
@@ -545,6 +599,89 @@ function oldCopy(text) {
   return ok;
 }
 
+// ----- Settings sections that need the Worker -----
+
+function accountSection() {
+  if (ME.status === 'auth') {
+    return `<section><h2 class="rule">Account</h2><p class="sub">The sign-in ended.</p>
+      <p><button class="primary" data-act="reload">Sign in again</button></p></section>`;
+  }
+  if (ME.status !== 'ok') return `<section><h2 class="rule">Account</h2><p class="sub">${ME.status === 'loading' ? 'Loading.' : 'No connection. Changes stay on this device.'}</p></section>`;
+  return `<section>
+      <h2 class="rule">Account</h2>
+      <p class="sub">Signed in as ${esc(ME.email)}. Your habits, tokens, and settings belong to this login only.</p>
+      <p><a class="btn" href="/cdn-cgi/access/logout">Sign out</a></p>
+    </section>`;
+}
+
+function demoSection() {
+  return `<section>
+      <h2 class="rule">Tasks and sync</h2>
+      <p class="sub">This is the demo, so it connects to nothing.</p>
+      ${location.hostname.endsWith('github.io') ? '<p class="hint">Your own board runs on your Cloudflare Worker. The README of the code repo says how to set it up.</p>' : `<p><a href="${esc(location.pathname)}#settings">Open the real board</a> to connect them.</p>`}
+    </section>`;
+}
+
+function taskSection() {
+  const has = ME.secrets.includes('todoist');
+  const problem = T.status === 'auth' || T.status === 'error' ? `<p class="hint warn">${esc(T.error)}</p>` : '';
+  return `<section>
+      <h2 class="rule">Tasks</h2>
+      <p class="sub">${has ? 'Todoist is connected.' : 'Connect Todoist to see your tasks on the board.'}</p>
+      ${problem}
+      <form data-form="todoist" class="stack">
+        <label>Todoist API token <input type="password" name="token" autocomplete="off" placeholder="${has ? 'Saved. Type a new one to replace it.' : 'From Todoist: Settings, Integrations, Developer'}"></label>
+        <div class="row"><button class="primary">Save</button>${has ? '<button type="button" data-act="secret-off" data-name="todoist">Remove</button>' : ''}</div>
+      </form>
+      <p class="hint">The server keeps the token encrypted, and sends it only to Todoist. No device keeps it. More task apps can come later.</p>
+    </section>`;
+}
+
+function backupSection() {
+  const b = ME.backup;
+  const state = b ? `Backup to ${esc(b.owner)}/${esc(b.repo)}. ${b.waiting ? `${b.waiting} files wait for the next backup.` : 'All files are backed up.'}` : 'No backup yet.';
+  return `<section>
+      <h2 class="rule">Backup to GitHub</h2>
+      <p class="sub">${state} The server writes changed files to your private repo each night.</p>
+      <form data-form="github" class="stack">
+        <label>GitHub user <input name="owner" value="${esc(b ? b.owner : '')}" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+        <label>Private repo <input name="repo" value="${esc(b ? b.repo : '')}" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+        <label>Token <input type="password" name="token" autocomplete="off" placeholder="${b ? 'Saved. Type a new one to replace it.' : 'Fine-grained token for this repo only'}"></label>
+        <div class="row"><button class="primary">Save</button>${b ? '<button type="button" data-act="backup-now">Back up now</button><button type="button" data-act="secret-off" data-name="github">Remove</button>' : ''}</div>
+      </form>
+      <p class="hint">Give the token access to this one repo, with Contents set to read and write.</p>
+    </section>`;
+}
+
+function widgetSection() {
+  const keys = ME.widgetKeys.map((k) => `<li><span>${esc(k.label)} <span class="hint">${k.used ? `used ${esc(new Date(k.used).toLocaleDateString())}` : 'not used yet'}</span></span>
+      <button data-act="widget-key-drop" data-id="${esc(k.id)}">Remove</button></li>`).join('');
+  const fresh = ui.newKey
+    ? `<div class="newkey"><p class="sub">Your new widget key. It shows only now.</p>
+        <input readonly value="${esc(ui.newKey)}" aria-label="New widget key">
+        <div class="row"><button class="primary" data-act="copy-key">Copy the key</button></div></div>`
+    : '';
+  return `<section>
+      <h2 class="rule">Phone widget</h2>
+      <p class="sub">The widget shows today's habits and the top tasks on the Home Screen and the Lock Screen. It runs in the free app Scriptable.</p>
+      <ol class="steps">
+        <li>Install Scriptable from the App Store.</li>
+        <li>Copy the script. In Scriptable, tap +, paste, and name the script Life Board.</li>
+        <li>Make a widget key here, and copy it.</li>
+        <li>Run the script once in Scriptable. Paste the board address and the key.</li>
+        <li>Add a Scriptable widget to the Home Screen. Edit it and choose the script Life Board.</li>
+      </ol>
+      <div class="row"><button data-act="copy-widget">Copy the widget script</button><a href="${WIDGET_URL}" target="_blank" rel="noopener">Open the script</a></div>
+      <form data-form="widget-key" class="row">
+        <input name="label" placeholder="Name, such as iPhone" aria-label="Name of the widget key" maxlength="40">
+        <button class="primary">Make a widget key</button>
+      </form>
+      ${fresh}
+      ${keys ? `<ul class="rows">${keys}</ul>` : ''}
+      <p class="hint">Board address: ${esc(location.origin)}. A key reads only what the widget shows. Widget parameter: type work or home to show one area.</p>
+    </section>`;
+}
+
 function viewSettings(t) {
   if (!widgetText) fetchWidget().then((text) => { widgetText = text; }).catch(() => {});
   const cfg = store.config();
@@ -557,44 +694,16 @@ function viewSettings(t) {
   const hours = Array.from({ length: 7 }, (_, i) => `<option value="${i}" ${i === (cfg.dayStartHour ?? 3) ? 'selected' : ''}>${i === 0 ? 'midnight' : `${i} am`}</option>`).join('');
   const limits = [1, 2, 3, 4, 5, 6, 7].map((n) => `<option ${n === (cfg.nowLimit || 3) ? 'selected' : ''}>${n}</option>`).join('');
 
-  const hasTodoist = !!todoistToken();
-  const sync = store.syncSettings();
   const areaOptions = [...cfg.areas.map((a) => [a.id, a.name]), ['hide', 'Hide']];
-  const projectRows = T.projects.map((p) => {
+  const projectRows = T.lists.map((p) => {
     const cur = (cfg.projectArea || {})[p.id] || C.guessArea(p.name);
     return `<li><span>${esc(p.name)}</span><select data-change="project-area" data-id="${esc(p.id)}" aria-label="Area for ${esc(p.name)}">${areaOptions
       .map(([v, name]) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select></li>`;
   }).join('');
 
-  const connections = DEMO ? `
-    <section>
-      <h2 class="rule">Todoist and sync</h2>
-      <p class="sub">This is the demo, so it cannot connect to Todoist or GitHub.</p>
-      <p><a href="${esc(location.pathname)}#settings">Open the real board</a> to connect them.</p>
-    </section>` : `
-    <section>
-      <h2 class="rule">Todoist</h2>
-      <p class="sub">${hasTodoist ? 'A token is saved on this device.' : 'Not connected.'} ${T.status === 'auth' || T.status === 'error' ? esc(T.error) : ''}</p>
-      <form data-form="todoist" class="stack">
-        <label>API token <input type="password" name="token" autocomplete="off" placeholder="${hasTodoist ? 'Saved. Type a new one to replace it.' : 'From Todoist: Settings, Integrations, Developer'}"></label>
-        <div class="row"><button class="primary">Save</button>${hasTodoist ? '<button type="button" data-act="todoist-off">Remove</button>' : ''}</div>
-      </form>
-      <p class="hint">The token stays in this browser. The board sends it only to api.todoist.com.</p>
-    </section>
-    <section>
-      <h2 class="rule">Sync for habits</h2>
-      <p class="sub">${store.connected() ? `Repo ${esc(sync.owner)}/${esc(sync.repo)}. ${esc(store.statusText)}` : 'Not connected. Habit data stays on this device.'}</p>
-      <form data-form="github" class="stack">
-        <label>GitHub user <input name="owner" value="${esc(sync.owner || '')}" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
-        <label>Private repo <input name="repo" value="${esc(sync.repo || '')}" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
-        <label>Token <input type="password" name="token" autocomplete="off" placeholder="${sync.token ? 'Saved. Type a new one to replace it.' : 'Fine-grained token for this repo only'}"></label>
-        <div class="row"><button class="primary">Save and sync</button>${store.connected() ? '<button type="button" data-act="github-off">Disconnect</button>' : ''}</div>
-      </form>
-      <p class="hint">Give the token access to this one repo, with Contents set to read and write. The token stays in this browser.</p>
-    </section>`;
-
   return `
     <div class="settings">
+    ${DEMO ? '' : accountSection()}
     <section>
       <h2 class="rule">Habits</h2>
       ${habitRows ? `<ul class="rows">${habitRows}</ul>` : ''}
@@ -614,20 +723,10 @@ function viewSettings(t) {
         <label class="checkline"><input type="checkbox" data-change="cfg-flip" ${cfg.flipPriority ? 'checked' : ''}> My priorities look reversed (P1 shows as P4)</label>
       </div>
     </section>
-    ${projectRows ? `<section><h2 class="rule">Projects</h2><p class="sub">Choose where each Todoist project shows.</p><ul class="rows">${projectRows}</ul></section>` : ''}
-    ${connections}
-    <section>
-      <h2 class="rule">Phone widget</h2>
-      <p class="sub">The widget shows today's habits and the top tasks on the Home Screen and the Lock Screen. It runs in the free app Scriptable.</p>
-      <ol class="steps">
-        <li>Install Scriptable from the App Store.</li>
-        <li>Copy the script. In Scriptable, tap +, paste, and name the script Life Board.</li>
-        <li>Run it once in Scriptable and type the 2 tokens.</li>
-        <li>Add a Scriptable widget to the Home Screen. Edit it and choose the script Life Board.</li>
-      </ol>
-      <div class="row"><button class="primary" data-act="copy-widget">Copy the widget script</button><a href="${WIDGET_URL}" target="_blank" rel="noopener">Open the script</a></div>
-      <p class="hint">Widget parameter: type work or home to show one area. iOS decides when the widget updates, often every 15 minutes or more.</p>
-    </section>
+    ${DEMO ? demoSection() : taskSection()}
+    ${projectRows ? `<section><h2 class="rule">Lists</h2><p class="sub">Choose where each list of ${esc(T.label)} shows.</p><ul class="rows">${projectRows}</ul></section>` : ''}
+    ${DEMO ? '' : backupSection()}
+    ${DEMO ? '' : widgetSection()}
     <section>
       <h2 class="rule">Data</h2>
       <p class="sub">Save a copy of the habits, notes, and settings. The copy has no tokens.</p>
@@ -662,7 +761,8 @@ const ACTIONS = {
     if (ui.view === 'trends') store.sync(trendPaths());
   },
   'sync-now'() {
-    refresh();
+    if (store.status === 'auth') location.reload();
+    else refresh();
   },
   habit(el) {
     const { id, date } = el.dataset;
@@ -676,19 +776,19 @@ const ACTIONS = {
     if (!task || row.classList.contains('leaving')) return;
     row.classList.add('leaving');
     setTimeout(() => change(
-      () => { T.raw = T.raw.filter((r) => String(r.id) !== task.id); },
+      () => { T.tasks = T.tasks.filter((x) => x.id !== task.id); },
       (a) => a.close(task.id),
-      'Todoist did not accept the change. The task is still open.',
+      `${T.label} did not accept the change. The task is still open.`,
     ), 400);
     const undo = task.recurring ? null : async () => {
       try {
-        await api().reopen(task.id);
+        await source.reopen(task.id);
       } catch {
-        toast('Todoist did not reopen the task.');
+        toast(`${T.label} did not reopen the task.`);
       }
       loadTasks();
     };
-    toast(task.recurring ? `Done. Todoist sets the next date for "${plain(task.title)}".` : `Done: ${plain(task.title)}`, undo);
+    toast(task.recurring ? `Done. ${T.label} sets the next date for "${plain(task.title)}".` : `Done: ${plain(task.title)}`, undo);
   },
   pick(el) {
     const t = today();
@@ -717,11 +817,11 @@ const ACTIONS = {
     ui.moveId = null;
     change(
       () => {
-        const raw = T.raw.find((r) => String(r.id) === id);
-        if (raw) raw.due = { date, is_recurring: false };
+        const t = T.tasks.find((x) => x.id === id);
+        if (t) Object.assign(t, { due: date, time: null });
       },
       (a) => a.setDue(id, date),
-      'Todoist did not accept the new date.',
+      `${T.label} did not accept the new date.`,
     );
     toast(`Moved to ${C.shortDate(date)}`);
   },
@@ -755,16 +855,49 @@ const ACTIONS = {
     });
     render(true);
   },
-  'todoist-off'() {
-    localStorage.removeItem(`${NS}:todoist`);
-    localStorage.removeItem(`${NS}:tasks`);
-    T.seq += 1;
-    Object.assign(T, { raw: [], projects: [], status: 'none', error: '', at: 0, sig: '' });
+  async 'secret-off'(el) {
+    try {
+      await apiCall(`secrets/${el.dataset.name}`, 'DELETE');
+    } catch (err) {
+      toast(err.message);
+    }
+    await loadMe();
+    if (el.dataset.name === 'todoist') {
+      localStorage.removeItem(`${NS}:tasks`);
+      await loadTasks();
+    }
     render(true);
   },
-  'github-off'() {
-    store.setSyncSettings(null);
+  async 'backup-now'() {
+    toast('Backing up.');
+    try {
+      const r = await apiCall('backup', 'POST', {});
+      toast(r.error ? `Backup: ${r.error}` : `Backup done. ${r.written} files written.`);
+    } catch (err) {
+      toast(err.message);
+    }
+    await loadMe();
     render(true);
+  },
+  async 'widget-key-drop'(el) {
+    try {
+      await apiCall(`widget-keys/${encodeURIComponent(el.dataset.id)}`, 'DELETE');
+    } catch (err) {
+      toast(err.message);
+    }
+    await loadMe();
+    render(true);
+  },
+  async 'copy-key'() {
+    try {
+      await navigator.clipboard.writeText(ui.newKey);
+      toast('The key is copied.');
+    } catch {
+      toast(oldCopy(ui.newKey) ? 'The key is copied.' : 'Select the key and copy it.');
+    }
+  },
+  reload() {
+    location.reload();
   },
   export() {
     const blob = new Blob([JSON.stringify(store.exportAll(), null, 1)], { type: 'application/json' });
@@ -818,8 +951,8 @@ const FORMS = {
     const text = form.elements.text.value.trim();
     if (!text) return;
     form.elements.text.value = '';
-    change(() => {}, (a) => a.quickAdd(text), 'Todoist did not add the task.');
-    toast('Sent to Todoist');
+    change(() => {}, (a) => a.add(text), `${T.label} did not add the task.`);
+    toast(`Sent to ${T.label}`);
   },
   'habit-add'(form) {
     const name = form.elements.name.value.trim();
@@ -831,29 +964,50 @@ const FORMS = {
     render(true);
     toast(since > today() ? `${name} starts ${C.shortDate(since)}.` : `${name} is on the board.`);
   },
-  todoist(form) {
+  async todoist(form) {
     const token = form.elements.token.value.trim();
     if (!token) return;
-    localStorage.setItem(`${NS}:todoist`, token);
-    T.status = 'ok';
+    form.elements.token.value = '';
+    try {
+      await apiCall('secrets/todoist', 'PUT', { token });
+      toast('Todoist is connected.');
+    } catch (err) {
+      toast(err.message);
+    }
+    await loadMe();
     T.at = 0;
     render(true);
-    loadTasks();
+    await loadTasks();
   },
-  github(form) {
-    const old = store.syncSettings();
-    const next = {
+  async github(form) {
+    const value = {
       owner: form.elements.owner.value.trim(),
       repo: form.elements.repo.value.trim(),
-      token: form.elements.token.value.trim() || old.token || '',
+      token: form.elements.token.value.trim(),
     };
-    if (!next.owner || !next.repo || !next.token) {
+    if (!value.owner || !value.repo || !value.token) {
       toast('Fill in the user, the repo, and the token.');
       return;
     }
-    store.setSyncSettings(next);
+    form.elements.token.value = '';
+    try {
+      await apiCall('secrets/github', 'PUT', value);
+      toast('The backup repo is saved.');
+    } catch (err) {
+      toast(err.message);
+    }
+    await loadMe();
     render(true);
-    store.sync(trendPaths()).then(() => render());
+  },
+  async 'widget-key'(form) {
+    try {
+      const r = await apiCall('widget-keys', 'POST', { label: form.elements.label.value.trim() || 'Widget' });
+      ui.newKey = r.key;
+    } catch (err) {
+      toast(err.message);
+    }
+    await loadMe();
+    render(true);
   },
 };
 
@@ -881,6 +1035,8 @@ const CHANGES = {
   },
   'cfg-flip'(el) {
     store.setConfig((c) => { c.flipPriority = el.checked; });
+    // The server reads the priorities with this setting, so it needs the new config first.
+    store.sync().then(loadTasks);
   },
   'project-area'(el) {
     store.setConfig((c) => {
@@ -952,16 +1108,52 @@ async function applyWake() {
 
 // ---------- start ----------
 
-function refresh() {
-  store.sync();
+// Learn who is signed in, then sync with the Worker. A different person on this
+// device starts with an empty local copy, so that no data mixes.
+async function connect() {
+  if (DEMO) return;
+  await loadMe();
+  if (ME.status === 'auth') {
+    store._setStatus('auth', 'Sign in again to sync.');
+    return;
+  }
+  if (ME.status !== 'ok') return;
+  const last = localStorage.getItem(`${NS}:email`);
+  if (last && last !== ME.email) {
+    store.clearLocal();
+    store.ensureConfig();
+    localStorage.removeItem(`${NS}:tasks`);
+    Object.assign(T, { lists: [], tasks: [], status: 'none', at: 0, sig: '' });
+  }
+  localStorage.setItem(`${NS}:email`, ME.email);
+  if (!store.connected()) store.setRemote(new WorkerRemote({ fetchFn: netFetch }), 'worker');
+}
+
+// The server needs the time zone of the user to know which day it is.
+// The board saves it only after a sync, so that a new device cannot replace the shared config.
+function saveZone() {
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (tz && store.status === 'ok' && store.config().tz !== tz) store.setConfig((c) => { c.tz = tz; });
+}
+
+async function refresh() {
+  if (!DEMO && ME.status !== 'ok') {
+    await connect();
+    render();
+  }
+  if (!DEMO && store.status === 'auth' && ME.status === 'auth') return;
+  await store.sync(ui.view === 'trends' ? trendPaths() : []);
+  saveZone();
   loadTasks();
 }
 
 loadTaskCache();
 showView();
-store.sync(ui.view === 'trends' ? trendPaths() : []);
-loadTasks();
 applyWake();
+connect().then(() => {
+  render();
+  return refresh();
+});
 
 let lastDay = today();
 let lastHour = new Date().getHours();

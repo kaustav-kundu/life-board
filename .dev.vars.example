@@ -1,0 +1,9 @@
+# Values for `npm run dev` only. Copy to .dev.vars (git-ignored).
+# DEV_USER signs you in on localhost without Cloudflare Access.
+DEV_USER=dev@example.com
+# DEMO_TASKS=1 uses sample tasks, so no Todoist token is needed.
+DEMO_TASKS=1
+# Make a key: openssl rand -base64 32
+DATA_KEY=
+ACCESS_TEAM=dev.cloudflareaccess.com
+ACCESS_AUD=dev

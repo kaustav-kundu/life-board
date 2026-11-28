@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Store, b64decode, b64encode } from '../js/store.js';
+import { Store } from '../js/store.js';
+import { GitHubRemote, b64decode, b64encode } from '../js/remote.js';
 
 // A small copy of localStorage.
 function memStorage() {
@@ -59,8 +60,8 @@ function fakeGitHub() {
 function device(gh, clock, token = 'good-token') {
   const storage = memStorage();
   const changes = [];
-  const store = new Store({ storage, fetchFn: gh.fetchFn, now: () => clock.t, pushDelay: -1, onChange: (why) => changes.push(why) });
-  store.setSyncSettings({ owner: 'me', repo: 'data', token });
+  const remote = new GitHubRemote({ owner: 'me', repo: 'data', token, fetchFn: gh.fetchFn });
+  const store = new Store({ storage, remote, now: () => clock.t, pushDelay: -1, onChange: (why) => changes.push(why) });
   return { store, storage, changes };
 }
 
@@ -72,7 +73,7 @@ test('base64 keeps non-ASCII text', () => {
 });
 
 test('works with no repo: data stays local', async () => {
-  const store = new Store({ storage: memStorage(), fetchFn: () => { throw new Error('no network call expected'); }, now: () => noon, pushDelay: -1 });
+  const store = new Store({ storage: memStorage(), now: () => noon, pushDelay: -1 });
   store.setHabit(DAY, 'walk', true);
   assert.equal(store.isDone('walk', DAY), true);
   assert.equal(await store.sync(), false);
@@ -183,13 +184,8 @@ test('no network gives the offline status, and the next sync sends the change', 
   const gh = fakeGitHub();
   let down = true;
   const storage = memStorage();
-  const store = new Store({
-    storage,
-    fetchFn: (...args) => (down ? Promise.reject(new TypeError('Failed to fetch')) : gh.fetchFn(...args)),
-    now: () => noon,
-    pushDelay: -1,
-  });
-  store.setSyncSettings({ owner: 'me', repo: 'data', token: 'good-token' });
+  const fetchFn = (...args) => (down ? Promise.reject(new TypeError('Failed to fetch')) : gh.fetchFn(...args));
+  const store = new Store({ storage, remote: new GitHubRemote({ owner: 'me', repo: 'data', token: 'good-token', fetchFn }), now: () => noon, pushDelay: -1 });
   store.setHabit(DAY, 'walk', true);
   await store.sync();
   assert.equal(store.status, 'offline');
@@ -201,18 +197,27 @@ test('no network gives the offline status, and the next sync sends the change', 
 
 test('a reload reads the data from storage', () => {
   const storage = memStorage();
-  const mk = () => new Store({ storage, fetchFn: null, now: () => noon, pushDelay: -1 });
+  const mk = () => new Store({ storage, now: () => noon, pushDelay: -1 });
   mk().setHabit(DAY, 'walk', true);
   assert.equal(mk().isDone('walk', DAY), true);
 });
 
-test('the token is stored only in the device sync settings', async () => {
+test('a new kind of remote reads every file again, and clearLocal empties the device', async () => {
   const gh = fakeGitHub();
   const a = device(gh, { t: noon });
+  a.store.setRemote(a.store.remote, 'github');
   a.store.setHabit(DAY, 'walk', true);
   await a.store.sync();
-  for (const file of gh.files.values()) assert.ok(!b64decode(file.content).includes('good-token'));
-  assert.ok(!JSON.stringify(a.store.exportAll()).includes('good-token'));
-  const withToken = a.storage.keys().filter((k) => a.storage.getItem(k).includes('good-token'));
-  assert.deepEqual(withToken, ['lb:sync']);
+  gh.log.length = 0;
+  a.store.setRemote(a.store.remote, 'github'); // same kind: versions stay
+  await a.store.sync();
+  assert.ok(!gh.log.some((x) => x.startsWith('PUT')));
+  a.store.setRemote(a.store.remote, 'other'); // new kind: the versions are gone
+  assert.equal(a.store._rec('habits/2026-11.json').version, null);
+  await a.store.sync(); // a full read gives the version back. Equal files need no push.
+  assert.ok(a.store._rec('habits/2026-11.json').version);
+  assert.ok(!gh.log.some((x) => x.startsWith('PUT')));
+  a.store.clearLocal();
+  assert.equal(a.store.isDone('walk', DAY), false);
+  assert.ok(!a.storage.keys().some((k) => k.includes(':file:')));
 });

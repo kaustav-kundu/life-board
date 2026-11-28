@@ -1,8 +1,8 @@
-// Task source. Todoist holds the tasks. The board reads them and sends changes back.
+// The Todoist task source. The Worker calls Todoist with the user's token.
+// The demo page uses DemoTasks, which has the same methods.
 // Todoist API v1: https://developer.todoist.com/api/v1/
-// The API allows browser calls (CORS) with a personal token.
 
-import { addDays, guessArea, splitDue } from './core.js';
+import { addDays, splitDue, withArea } from './core.js';
 
 const TODOIST = 'https://api.todoist.com/api/v1';
 
@@ -77,31 +77,34 @@ export class Todoist {
   }
 }
 
-// Convert a Todoist task to the form the board uses. Returns null for a task to skip.
-export function normalizeTask(raw, cfg, projects) {
+// Convert a Todoist task to the shape that every task source gives.
+// Returns null for a task to skip. tz: the user's time zone, for tasks with a time.
+export function todoistTask(raw, { flip = false, tz = null } = {}) {
   if (raw.checked || raw.is_deleted) return null;
   if (raw.responsible_uid && raw.user_id && raw.responsible_uid !== raw.user_id) return null;
-  const project = projects.find((p) => p.id === raw.project_id);
-  const area = (cfg.projectArea || {})[raw.project_id] || guessArea(project && project.name);
-  if (area === 'hide') return null;
   const due = raw.due || {};
-  const when = splitDue(due.datetime || due.date || null);
+  const when = splitDue(due.datetime || due.date || null, tz);
   const level = Number(raw.priority) || 1;
   return {
     id: String(raw.id),
     title: raw.content || '',
-    area,
+    listId: raw.project_id ? String(raw.project_id) : null,
     // The API stores 4 for the top level, which the app shows as P1.
-    pri: cfg.flipPriority ? level : 5 - level,
+    pri: flip ? level : 5 - level,
     due: when.date,
     time: when.time,
     deadline: raw.deadline && raw.deadline.date ? raw.deadline.date.slice(0, 10) : null,
     recurring: !!due.is_recurring,
-    project: project ? project.name : '',
-    projectId: raw.project_id || null,
     addedAt: raw.added_at || raw.created_at || '',
     url: `https://app.todoist.com/app/task/${encodeURIComponent(raw.id)}`,
   };
+}
+
+export const todoistList = (p) => ({ id: String(p.id), name: p.name || '' });
+
+// The Todoist task as the board uses it: the common shape plus the area.
+export function normalizeTask(raw, cfg, projects) {
+  return withArea(todoistTask(raw, { flip: cfg.flipPriority }), cfg, projects.map(todoistList));
 }
 
 // Sample tasks for the demo page (?demo). Same methods as Todoist. Nothing leaves the browser.

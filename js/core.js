@@ -28,9 +28,21 @@ export function daysBetween(a, b) {
   return Math.round((parseYmd(b) - parseYmd(a)) / DAY_MS);
 }
 
+// The calendar date of a moment in a time zone such as 'Europe/Berlin'.
+// No zone, or a zone this runtime does not know: the local zone of the runtime.
+export function ymdIn(date, tz) {
+  if (!tz) return ymd(date);
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+  } catch {
+    return ymd(date);
+  }
+}
+
 // The board's "today". A day starts at startHour, so 1 am still counts as yesterday.
-export function todayYmd(now = new Date(), startHour = 0) {
-  return ymd(new Date(now.getTime() - startHour * 3600000));
+// The server gives tz, because its own clock is in UTC.
+export function todayYmd(now = new Date(), startHour = 0, tz = null) {
+  return ymdIn(new Date(now.getTime() - startHour * 3600000), tz);
 }
 
 export function monthOf(s) {
@@ -39,17 +51,26 @@ export function monthOf(s) {
 
 // Convert a Todoist due value to a local date and an optional time.
 // Forms: 'YYYY-MM-DD', 'YYYY-MM-DDTHH:MM:SS' (floating), 'YYYY-MM-DDTHH:MM:SSZ' (UTC).
-export function splitDue(value) {
+export function splitDue(value, tz = null) {
   if (!value) return { date: null, time: null };
   if (value.length <= 10) return { date: value, time: null };
   if (value.endsWith('Z')) {
     const d = new Date(value);
     if (Number.isNaN(d.getTime())) return { date: value.slice(0, 10), time: null };
-    const hh = String(d.getHours()).padStart(2, '0');
-    const mm = String(d.getMinutes()).padStart(2, '0');
-    return { date: ymd(d), time: `${hh}:${mm}` };
+    return { date: ymdIn(d, tz), time: hhmmIn(d, tz) };
   }
   return { date: value.slice(0, 10), time: value.slice(11, 16) || null };
+}
+
+function hhmmIn(d, tz) {
+  if (tz) {
+    try {
+      return new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d);
+    } catch {
+      // Fall through to the local zone.
+    }
+  }
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
 // ---------- priority ----------
@@ -180,9 +201,19 @@ export function defaultConfig(today) {
   };
 }
 
-// First guess for a Todoist project that has no area yet.
-export function guessArea(projectName) {
-  return /\b(work|job|office|research|career)\b/i.test(projectName || '') ? 'work' : 'home';
+// First guess for a task list (a Todoist project) that has no area yet.
+export function guessArea(listName) {
+  return /\b(work|job|office|research|career)\b/i.test(listName || '') ? 'work' : 'home';
+}
+
+// Give a task from any task source its area. Returns null for a task in a hidden list.
+// A task has: id, title, listId, pri, due, time, deadline, recurring, addedAt, url.
+export function withArea(task, cfg, lists) {
+  if (!task) return null;
+  const list = lists.find((l) => l.id === task.listId);
+  const area = (cfg.projectArea || {})[task.listId] || guessArea(list && list.name);
+  if (area === 'hide') return null;
+  return { ...task, area, project: list ? list.name : '', projectId: task.listId };
 }
 
 // State of one habit on one day:

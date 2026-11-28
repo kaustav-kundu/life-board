@@ -1,3 +1,7 @@
 .DS_Store
 node_modules/
 .claude/
+wrangler.jsonc
+.wrangler/
+.dev.vars
+*.sql

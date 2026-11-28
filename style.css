@@ -851,6 +851,13 @@ button.cell:hover { border-color: var(--ink-3); }
 }
 .steps li + li { margin-top: 4px; }
 
+.newkey input {
+  width: 100%;
+  margin: 8px 0;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 13px;
+}
+
 /* ---------- footer and toast ---------- */
 
 .foot {

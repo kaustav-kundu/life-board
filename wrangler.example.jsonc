@@ -1,0 +1,28 @@
+// The Worker config. Copy this file to wrangler.jsonc and fill in the FILL_IN values.
+// wrangler.jsonc is git-ignored, because it names your Cloudflare account parts.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "life-board",
+  "main": "worker/src/index.js",
+  "compatibility_date": "2026-11-20",
+  // The board's files. .assetsignore lists the only files that Cloudflare serves.
+  "assets": { "directory": ".", "binding": "ASSETS" },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "life-board",
+      "database_id": "FILL_IN (from: npx wrangler d1 create life-board)",
+      "migrations_dir": "worker/migrations"
+    }
+  ],
+  // The nightly backup to GitHub, at 03:00 UTC.
+  "triggers": { "crons": ["0 3 * * *"] },
+  "vars": {
+    // From Zero Trust: Settings, Custom Pages (team domain), and the Access application (AUD tag).
+    "ACCESS_TEAM": "FILL_IN.cloudflareaccess.com",
+    "ACCESS_AUD": "FILL_IN",
+    // Optional: only these emails, with commas. Empty: the Access policy decides.
+    "ALLOWED_EMAILS": ""
+  },
+  "observability": { "enabled": true }
+}
